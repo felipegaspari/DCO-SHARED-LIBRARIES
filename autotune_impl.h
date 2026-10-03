@@ -177,24 +177,12 @@ static void disable_all_oscillators_and_range_pwm() {
 
     if (i == currentDCO) {
       pio_sm_set_enabled(pioN, sm, true);
-      if (i & 1) {
-        // OSC B: DMA ring owns TXF; pitch via SM clkdiv (voices.ino path).
-        const uint8_t voice = (uint8_t)(i >> 1);
-        const uint32_t total_cycles =
-            clkdiv_live_total_cycles(sysClock_Hz_cached_float, 440.0f);
-        dco_wave_set_clkdiv(voice, total_cycles);
-      } else {
-        pio_sm_put(pioN, sm, get_osc_clk_div(i, 440.0f));
-        pio_sm_exec(pioN, sm, pio_encode_pull(false, true));
-      }
+      // Pitch via sketch hook (A: TXF; B: DMA SM clkdiv). No clkdiv macros here.
+      dco_set_osc_freq((uint8_t)i, 440.0f);
       write_range_pwm(i, ampComp440[i]); // max voltage to drive integrator output low
     } else {
       pio_sm_set_enabled(pioN, sm, false);
-      // OSC B TXF is DMA-fed; do not pio_sm_put into it.
-      if ((i & 1) == 0) {
-        pio_sm_put(pioN, sm, 0);
-        pio_sm_exec(pioN, sm, pio_encode_pull(false, false));
-      }
+      dco_set_osc_freq((uint8_t)i, 0.0f);
 
       pio_park_osc_reset((uint8_t)i, osc_park_reset_level((uint8_t)i));
 
