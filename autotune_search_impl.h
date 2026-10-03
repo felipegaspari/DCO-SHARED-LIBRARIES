@@ -1680,18 +1680,21 @@ bool calibrate_DCO_freq_trace(DCOCalibrationContext& ctx) {
     ampByPair[firstRung + k] = gridAmp[k];
   }
   // Pair 1 = manual-cal low anchor (amp+freq). Never re-search this rung.
+  // Do NOT add_known(manualFreq, manualAmp): that (noteFreq, amp) pair is not
+  // on f∝A and poisons seeds for the next geometric amps (pair 2 collapse).
   gridAmp[0] = (uint16_t)manualAmp;
   ampByPair[firstRung] = (uint16_t)manualAmp;
   freqByPair[firstRung] = manualFreq;
-  add_known(manualFreq, (float)manualAmp);
   cal_report_set_pair(firstRung, kCalDutyErrUnknown, CAL_SRC_MANUAL);
   Serial.println((String)"[FREQ_TRACE] DCO=" + ctx.dcoIndex +
                  " pair=" + firstRung + " amp=" + manualAmp +
                  " manual freq=" + fmt_freq(manualFreq) +
-                 " (pinned low-anchor, not searched)");
+                 " (pinned low-anchor, not searched, not in f∝A seed)");
 
-  // Measure one grid amp: seed freq-for-amp, then duty50 search. Amp is never
-  // changed (no retry_rung). Last rung uses the full-amp seed helpers + FINE.
+  // One geometric frequency step above the manual note (same stepRatio).
+  const float fTargetPair2 = manualFreq * ampStepRatio;
+
+  // Measure one grid amp: seed freq-for-amp from measured-only known[].
   // Pair 1 (k==0) is already pinned — callers must not invoke this for k==0.
   auto measure_grid_amp = [&](int k) -> bool {
     if (calibrationCancelRequested) {
@@ -1702,6 +1705,7 @@ bool calibrate_DCO_freq_trace(DCOCalibrationContext& ctx) {
     }
     const int pair = firstRung + k;
     const uint16_t amp = gridAmp[k];
+    // Seed from measured points only (manual pin is not in known[]).
     float fSeed = freq_trace_guess(knownAmp, knownFreq, knownCount, (float)amp);
     float window = gridWindow;
     bool useFine = false;
@@ -1728,6 +1732,16 @@ bool calibrate_DCO_freq_trace(DCOCalibrationContext& ctx) {
         if (knownAmp[iMax] > 0.0f) {
           fSeed = knownFreq[iMax] * ((float)DIV_COUNTER / knownAmp[iMax]);
         }
+      }
+    } else if (k == 1) {
+      // Pair 2: seed at one geometric freq step above the manual note.
+      fSeed = fTargetPair2;
+    } else if (k + 1 < nRungs && freqByPair[firstRung + k + 1] > 0.0f) {
+      // Low rungs: step down from the next higher measured pair.
+      const float fFromAbove =
+        freqByPair[firstRung + k + 1] / fmaxf(ampStepRatio, 1.001f);
+      if (!(fSeed > 0.0f) || fSeed <= manualFreq) {
+        fSeed = fFromAbove;
       }
     }
     if (fSeed <= 0.0f) {
@@ -1790,6 +1804,81 @@ bool calibrate_DCO_freq_trace(DCOCalibrationContext& ctx) {
       return false;
     }
   }
+
+  // Retarget pair-2 amp after ups: blind A_L*ratio lands near the manual note
+  // because the pinned (noteFreq, amp) is not on f∝A. If the geometric amp's
+  // predicted freq (measured slope only) is within half a step of pair 1,
+  // choose amp for fTarget = manualFreq * stepRatio from that slope instead.
+  if (nRungs >= 3 && upStart > 1) {
+    const uint16_t geomAmp2 = gridAmp[1];
+    const float fPredGeom =
+      freq_trace_guess(knownAmp, knownFreq, knownCount, (float)geomAmp2);
+    const float halfStep = powf(fmaxf(ampStepRatio, 1.001f), 0.5f);
+    const bool collapses = !(fPredGeom > manualFreq * halfStep);
+
+    if (collapses) {
+      float ampGuess = freq_trace_guess(knownFreq, knownAmp, knownCount,
+                                        fTargetPair2);
+      int32_t a2;
+      if (ampGuess > (float)manualAmp) {
+        a2 = (int32_t)lroundf(ampGuess);
+      } else {
+        // Fallback: scale nearest measured amp by fTarget / fMeasured.
+        int iNear = -1;
+        for (int i = 0; i < knownCount; ++i) {
+          if (!(knownFreq[i] > 0.0f) || !(knownAmp[i] > 0.0f)) continue;
+          if (iNear < 0 ||
+              fabsf(logf(knownFreq[i] / fTargetPair2)) <
+                fabsf(logf(knownFreq[iNear] / fTargetPair2))) {
+            iNear = i;
+          }
+        }
+        if (iNear >= 0) {
+          a2 = (int32_t)lroundf(knownAmp[iNear] *
+                                (fTargetPair2 / knownFreq[iNear]));
+        } else {
+          a2 = (int32_t)geomAmp2;
+        }
+      }
+
+      int32_t aLo = manualAmp + 1;
+      int32_t aHi = (upStart < nRungs)
+                      ? ((int32_t)gridAmp[upStart] - 1)
+                      : ((int32_t)DIV_COUNTER - 1);
+      if (aHi <= aLo) aHi = aLo + 1;
+      if (a2 < aLo) a2 = aLo;
+      if (a2 > aHi) a2 = aHi;
+
+      Serial.println((String)"[FREQ_TRACE] DCO=" + ctx.dcoIndex +
+                     " pair2 amp retarget geom=" + geomAmp2 +
+                     " -> " + a2 +
+                     " fTarget=" + fmt_freq(fTargetPair2) +
+                     " fPredGeom=" +
+                     ((fPredGeom > 0.0f) ? fmt_freq(fPredGeom) : String("n/a")) +
+                     " (collapsed into pair1)");
+      gridAmp[1] = (uint16_t)a2;
+      ampByPair[firstRung + 1] = (uint16_t)a2;
+
+      // Keep unmeasured low rungs (2 .. upStart-1) strictly increasing.
+      for (int k = 2; k < upStart && k < nRungs - 1; ++k) {
+        if (gridAmp[k] <= gridAmp[k - 1]) {
+          uint32_t next = (uint32_t)gridAmp[k - 1] + 1u;
+          if (next >= (uint32_t)gridAmp[upStart]) {
+            next = (uint32_t)gridAmp[upStart] - 1u;
+          }
+          if (next <= gridAmp[k - 1]) {
+            next = (uint32_t)gridAmp[k - 1] + 1u;
+          }
+          if (next >= (uint32_t)DIV_COUNTER) {
+            next = (uint32_t)DIV_COUNTER - 1u;
+          }
+          gridAmp[k] = (uint16_t)next;
+          ampByPair[firstRung + k] = gridAmp[k];
+        }
+      }
+    }
+  }
+
   for (int k = upStart - 1; k >= 1; --k) {
     if (!measure_grid_amp(k)) {
       return false;
