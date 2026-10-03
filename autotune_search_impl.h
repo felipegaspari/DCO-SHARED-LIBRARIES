@@ -4,6 +4,10 @@
 #include "autotune.h"
 #include <math.h>
 
+#define FREQ_TRACE_AMP_GEOM_GRID 1
+constexpr uint32_t kFreqTraceAmpGeomGridMagic = 0x414D4747u;  // 'AMGG'
+const uint32_t kFreqTraceAmpGeomGridBuilder = kFreqTraceAmpGeomGridMagic;
+
 // =============================================================================
 // Search State & Internal Telemetry
 // =============================================================================
@@ -1321,297 +1325,544 @@ bool calibrate_DCO_freq_trace(DCOCalibrationContext& ctx) {
   return cal_table_is_monotonic(ctx.calibrationData, numPairs, ctx.dcoIndex, "FREQ_TRACE_ERROR");
 }*/
 
-/**
- * @file autotune_search_impl.h
- * @brief Unbroken Geometric Amplitude Ladder with Polynomial Frequency Approximation.
- */
+// Re-anchor stops when |f-440| is within this (Hz).
+static constexpr float kAnchorToleranceHz = 0.1f;
 
- bool calibrate_DCO_freq_trace(DCOCalibrationContext& ctx) {
-  constexpr int numPairs  = (int)(chanLevelVoiceDataSize / 2); // 22 pairs total (0..21)
-  constexpr int topPair   = 20;                               // Pair 20 is 14000 counts
+// Trace the freq(amp comp) curve by fixing a geometric amp-comp grid and
+// measuring frequency at duty = 50% on each rung (amp → freq). Pair 0 is amp
+// comp 0; pairs 1..(numPairs-1) are the measured grid with the **last pair**
+// at DIV_COUNTER (real measured freq — no fake 200 kHz sentinel). No
+// find_highest_freq; never DIV_COUNTER+1. Returns false when the emitted table
+// fails monotonicity.
+bool calibrate_DCO_freq_trace(DCOCalibrationContext& ctx) {
+  constexpr int numPairs   = (int)(chanLevelVoiceDataSize / 2);
+  constexpr int firstRung  = 1;              // pair 0 = amp-comp-0 endpoint
+  constexpr int lastRung   = numPairs - 1;   // last table pair = measured DIV_COUNTER
+  constexpr int nRungs     = lastRung - firstRung + 1;  // 21 with 22-pair tables
+  static_assert(nRungs >= 4, "table needs room for a geometric amp grid");
+
+  // Unmistakable on serial: if this line is missing, the board is not running
+  // the amp-geom builder (stale binary / old shared symlink).
+  Serial.println((String)"[FREQ_TRACE] DCO=" + ctx.dcoIndex +
+                 " builder=AMP_GEOM_GRID A_H=DIV_COUNTER(" + DIV_COUNTER +
+                 ") pairs=" + numPairs +
+                 " (no sentinel, no freq-ladder, never DIV_COUNTER+1)");
+  calReportAmpGrid = true;
+  calReportLadderInterval = 0;  // obsolete freq-ladder label — do not print
+
+  // Every point measured in this run feeds freq_trace_guess() seeds.
   constexpr int kMaxKnown = numPairs + 8;
-  const float   r         = calibration_interval_ratio();
-
   float knownFreq[kMaxKnown];
   float knownAmp[kMaxKnown];
   int   knownCount = 0;
-
   auto add_known = [&](float f, float a) {
     if (knownCount < kMaxKnown) {
-      knownFreq[knownCount] = f; knownAmp[knownCount] = a; ++knownCount;
+      knownFreq[knownCount] = f;
+      knownAmp[knownCount]  = a;
+      ++knownCount;
     }
   };
 
   float    freqByPair[numPairs];
   uint16_t ampByPair[numPairs];
-
-  // =========================================================================
-  // 1. 440 Hz REFERENCE PROBE (Point 1 of 4: Scale Scaffolding)
-  // =========================================================================
-  uint16_t anchorAmp = ampComp440[ctx.dcoIndex];
-  uint8_t  pwCh      = cal_pw_channel(ctx.dcoIndex);
-
-  Serial.println((String)"[FREQ_TRACE_INIT] DCO=" + ctx.dcoIndex +
-  " Recalled anchorAmp=" + anchorAmp +
-  " | PW Channel=" + pwCh + " (GP" + PW_PINS[pwCh] +
-  ") PW_CENTER=" + PW_CENTER[pwCh] +
-  " (Hardware Readback CC=" + pw_level_readback(pwCh) + ")");
-
-  if (anchorAmp == 0) {
-    Serial.println((String)"[FREQ_TRACE_GUARD] DCO=" + ctx.dcoIndex +
-    " 440 Hz anchor is 0! Run manual step 2 first.");
-    return false;
+  for (int p = 0; p < numPairs; ++p) {
+    freqByPair[p] = 0.0f;
+    ampByPair[p]  = 0;
   }
 
+  // --- Anchor at the manual 440 Hz operating point --------------------------
+  uint16_t anchorAmp = ampComp440[ctx.dcoIndex];
+  if (anchorAmp == 0) {
+    Serial.println((String)"[FREQ_TRACE_GUARD] DCO=" + ctx.dcoIndex +
+                   " 440 Hz anchor not set - run manual calibration step 2" +
+                   " (PARAM_AMP_COMP_440) and store it; aborting (previous table kept)");
+    return false;
+  }
   float anchorFreq = find_freq_for_duty50(
     anchorAmp, note_to_freq(manual_cal_reference_note),
     kAnchorAcquireWindowRatio, true);
-
-  if (calibrationCancelRequested || anchorFreq <= 0.0f) {
-    Serial.println((String)"[FREQ_TRACE_GUARD] DCO=" + ctx.dcoIndex +
-    " No signal at manual anchor amp=" + anchorAmp + "; aborting.");
+  if (calibrationCancelRequested) {
     return false;
   }
-
-  add_known(anchorFreq, (float)anchorAmp); 
+  if (anchorFreq <= 0.0f) {
+    const uint8_t anchorPwCh = cal_pw_channel(ctx.dcoIndex);
+    Serial.println((String)"[FREQ_TRACE_GUARD] DCO=" + ctx.dcoIndex +
+                   " no signal at manual anchor amp=" + anchorAmp +
+                   " PW_raw=" + pw_level_readback(anchorPwCh) +
+                   " (centre " + PW_CENTER[anchorPwCh] + ")" +
+                   "; aborting (previous table kept)");
+    return false;
+  }
+  add_known(anchorFreq, (float)anchorAmp);
   float anchorGapUs = g_lastFreqBisectGapUs;
   Serial.println((String)"[FREQ_TRACE] DCO=" + ctx.dcoIndex +
-  " Reference acquired: AMP=" + anchorAmp + " Freq=" + fmt_freq(anchorFreq) + " Hz" +
-  freq_trace_quality(anchorGapUs, anchorFreq, g_lastFreqBisectProbes, g_lastSettleChecks));
+                 " anchor amp=" + anchorAmp + " freq=" + fmt_freq(anchorFreq) +
+                 freq_trace_quality(anchorGapUs, anchorFreq,
+                                    g_lastFreqBisectProbes, g_lastSettleChecks));
 
-  // =========================================================================
-  // 2. 440 Hz REFERENCE REFINEMENT (Fine-tunes the physical model)
-  // =========================================================================
+  // --- Manual trim seed (model + A_L for the geometric grid) ---------------
+  int32_t manualAmp = (int32_t)ctx.initManualAmpByOsc[ctx.dcoIndex] +
+                      (int32_t)ctx.manualOffsetByOsc[ctx.dcoIndex];
+  if (manualAmp < 1) manualAmp = 1;
+  if (manualAmp > (int32_t)DIV_COUNTER) manualAmp = (int32_t)DIV_COUNTER;
   {
-    float target440 = note_to_freq(manual_cal_reference_note);
-    uint16_t storedAmp = anchorAmp;
-    float cents = 1200.0f * log2f(anchorFreq / target440);
-    // freq_trace_guess() necesita al menos 2 puntos para interpolar.
-    int tries = (knownCount >= 2) ? cal_precision().anchorTries : 0;
+    const float nominalHz = note_to_freq(manual_DCO_calibration_start_note);
+    float found = find_freq_for_duty50(
+      (uint16_t)manualAmp, nominalHz, kManualNoteWindowRatio, true);
+    if (calibrationCancelRequested) {
+      return false;
+    }
+    if (found > 0.0f) {
+      add_known(found, (float)manualAmp);
+      const float cents = 1200.0f * log2f(found / nominalHz);
+      Serial.println((String)"[FREQ_TRACE_MANUAL] DCO=" + ctx.dcoIndex +
+                     " amp=" + manualAmp + " freq=" + fmt_freq(found) +
+                     " nominal=" + nominalHz + " dev=" + cents + " cents" +
+                     freq_trace_quality(g_lastFreqBisectGapUs, found,
+                                        g_lastFreqBisectProbes,
+                                        g_lastSettleChecks));
+    } else {
+      Serial.println((String)"[FREQ_TRACE_MANUAL] DCO=" + ctx.dcoIndex +
+                     " no signal at manual trim amp=" + manualAmp +
+                     " (nominal=" + nominalHz + "); continuing without it");
+    }
+  }
 
-    for (int attempt = 0; attempt < tries && fabsf(anchorFreq - target440) > 0.1f; ++attempt) {
-      if (calibrationCancelRequested) return false;
+  // --- Re-anchor at 440 Hz --------------------------------------------------
+  {
+    const float target440 = note_to_freq(manual_cal_reference_note);
+    const uint16_t storedAmp = anchorAmp;
+    float cents = 1200.0f * log2f(anchorFreq / target440);
+    int tries = cal_precision().anchorTries;
+    if (tries < 1) tries = 1;
+
+    for (int attempt = 0;
+         attempt < tries &&
+         fabsf(anchorFreq - target440) > kAnchorToleranceHz;
+         ++attempt) {
+      if (calibrationCancelRequested) {
+        return false;
+      }
       float ampGuess = freq_trace_guess(knownFreq, knownAmp, knownCount, target440);
       int32_t ampNext = (int32_t)lroundf(ampGuess);
       if (ampNext < 1) ampNext = 1;
       if (ampNext > (int32_t)DIV_COUNTER) ampNext = (int32_t)DIV_COUNTER;
-      if (ampNext == (int32_t)anchorAmp) ampNext += (anchorFreq < target440) ? 1 : -1;
-      if (ampNext < 1 || ampNext > (int32_t)DIV_COUNTER) break;
+      if (ampNext == (int32_t)anchorAmp) {
+        ampNext += (anchorFreq < target440) ? 1 : -1;
+        if (ampNext < 1 || ampNext > (int32_t)DIV_COUNTER) {
+          break;
+        }
+      }
 
-      float found = find_freq_for_duty50((uint16_t)ampNext, target440, kAnchorWindowRatio, true);
-      if (found <= 0.0f) break;
+      float found = find_freq_for_duty50(
+        (uint16_t)ampNext, target440, kAnchorWindowRatio, true);
+      if (found <= 0.0f) {
+        Serial.println((String)"[FREQ_TRACE_ANCHOR] DCO=" + ctx.dcoIndex +
+                       " no signal at amp=" + ampNext + "; keeping amp=" + anchorAmp);
+        break;
+      }
       add_known(found, (float)ampNext);
 
-      float newCents = 1200.0f * log2f(found / target440);
+      const float newCents = 1200.0f * log2f(found / target440);
       if (fabsf(newCents) < fabsf(cents)) {
-        anchorAmp = (uint16_t)ampNext; anchorFreq = found; anchorGapUs = g_lastFreqBisectGapUs; cents = newCents;
+        anchorAmp   = (uint16_t)ampNext;
+        anchorFreq  = found;
+        anchorGapUs = g_lastFreqBisectGapUs;
+        cents       = newCents;
       }
     }
 
-    // El refinamiento vale solo para esta corrida: el ancla guardada es la
-    // de la calibracion manual y no se pisa.
-    (void)storedAmp;
-  }
+    cents = 1200.0f * log2f(anchorFreq / target440);
+    Serial.println((String)"[FREQ_TRACE_ANCHOR] DCO=" + ctx.dcoIndex +
+                   " stored=" + storedAmp + " refined=" + anchorAmp +
+                   " freq=" + fmt_freq(anchorFreq) + " dev=" + cents + " cents" +
+                   " (tol=" + kAnchorToleranceHz + " Hz)" +
+                   " gapUs=" + anchorGapUs +
+                   " dutyErr=" + duty_err_pct_from_gap(anchorGapUs, anchorFreq) + "%");
 
-  // =========================================================================
-  // 3. GENERATE UNBROKEN GEOMETRIC AMPLITUDE LADDER (Pairs 1 to 20)
-  // =========================================================================
-  uint16_t manualAmp;
-  {
-    int32_t manualAmp32 = (int32_t)ctx.initManualAmpByOsc[ctx.dcoIndex] + (int32_t)ctx.manualOffsetByOsc[ctx.dcoIndex];
-    if (manualAmp32 < 1) manualAmp32 = 1;
-    if (manualAmp32 >= (int32_t)anchorAmp) manualAmp32 = (int32_t)anchorAmp - 1;
-    manualAmp = (uint16_t)manualAmp32;
-  }
-
-  ampByPair[1] = manualAmp;
-
-  // Par donde cae el ancla de 440 Hz, derivado de las notas de la escalera.
-  int anchorPair = 1 + (int)lroundf(
-      (float)(manual_cal_reference_note - manual_DCO_calibration_start_note) /
-      (float)calibration_note_interval);
-  if (anchorPair < 2) anchorPair = 2;
-  if (anchorPair > topPair) anchorPair = topPair;
-
-  // Razon derivada de los DOS puntos manuales (nota grave y 440),
-  // no de un DIV_COUNTER arbitrario.
-  float rTotal = powf((float)anchorAmp / (float)manualAmp,
-                      1.0f / (float)(anchorPair - 1));
-
-  for (int p = 2; p <= topPair; ++p) {
-    float a = (float)manualAmp * powf(rTotal, (float)(p - 1));
-    if (a > (float)DIV_COUNTER) a = (float)DIV_COUNTER;
-    ampByPair[p] = (uint16_t)lroundf(a);
-    if (ampByPair[p] <= ampByPair[p - 1]) ampByPair[p] = ampByPair[p - 1] + 1;
-  }
-
-  // El peldano del ancla es exactamente la medicion manual.
-  ampByPair[anchorPair] = anchorAmp;
-
-  calReportLadderInterval = calibration_note_interval;
-  calReportAnchorPair     = anchorPair;
-
-  int startPairUp = 2;
-  for (int p = 2; p <= topPair; ++p) {
-    if (ampByPair[p] >= anchorAmp) {
-      startPairUp = p;
-      break;
+    if (anchorAmp != storedAmp) {
+      ampComp440[ctx.dcoIndex] = anchorAmp;
+      update_FS_AmpComp440(ctx.dcoIndex, anchorAmp);
+      Serial.println((String)"[FREQ_TRACE_ANCHOR] DCO=" + ctx.dcoIndex +
+                     " manual 440 Hz value corrected " + storedAmp + " -> " +
+                     anchorAmp + " and persisted");
     }
   }
 
-  // =========================================================================
-  // 4. BOOTSTRAP PROBES AROUND 440 Hz (Expand the regression matrix)
-  // =========================================================================
+  // --- Bootstrap cluster (model only) ---------------------------------------
   {
-    int nBootstrap = (calibrationPrecision == CAL_PRECISION_FAST) ? 2 : 4;
+    const int nBootstrap =
+      (calibrationPrecision == CAL_PRECISION_FAST) ? 2 : 4;
     for (int b = 0; b < nBootstrap; ++b) {
-      if (calibrationCancelRequested) return false;
-      int32_t amp = lroundf((float)anchorAmp * exp2f((float)kBootstrapSemitones[b] / 12.0f));
-      if (amp <= (int32_t)manualAmp || amp >= (int32_t)DIV_COUNTER || amp == (int32_t)anchorAmp) continue;
+      if (calibrationCancelRequested) {
+        return false;
+      }
+      int32_t amp = lroundf((float)anchorAmp *
+                            exp2f((float)kBootstrapSemitones[b] / 12.0f));
+      if (amp < 1) amp = 1;
+      if (amp > (int32_t)DIV_COUNTER) amp = (int32_t)DIV_COUNTER;
+      if (amp == (int32_t)anchorAmp) {
+        continue;
+      }
 
       float fSeed = freq_trace_guess(knownAmp, knownFreq, knownCount, (float)amp);
       if (fSeed <= 0.0f) fSeed = anchorFreq;
-      float fFound = find_freq_for_duty50((uint16_t)amp, fSeed, r, true);
-      if (fFound > 0.0f) add_known(fFound, (float)amp);
-    }
-  }
-
-  // =========================================================================
-  // 5. SWEEP RUNGS OUTWARD (UPWARDS from Middle -> Pair 20)
-  // =========================================================================
-  // Tolerancia para aceptar un par como medido de verdad.
-  constexpr float kRungMaxErrPct = 1.0f;
-
-  for (int p = startPairUp; p <= topPair; ++p) {
-    if (calibrationCancelRequested) return false;
-    uint16_t fixedAmp = ampByPair[p];
-
-    float fGuess = freq_trace_guess(knownAmp, knownFreq, knownCount, (float)fixedAmp);
-    float fMin = (p == startPairUp) ? anchorFreq : freqByPair[p - 1];
-    if (fGuess <= fMin) fGuess = fMin * 1.15f;
-
-    Serial.println((String)"  ---> Tuning Pair " + p + " @ ~" + fmt_freq(fGuess) + " Hz (AMP=" + fixedAmp + ")");
-
-    float found = find_freq_for_duty50(fixedAmp, fGuess, 1.30f, true);
-    if (found <= fMin) found = fMin * 1.05f;
-
-    const float errPct = fabsf((float)duty_err_pct_from_gap(g_lastFreqBisectGapUs, found));
-    const uint8_t src  = (p == topPair) ? CAL_SRC_ENDPOINT_FULL : CAL_SRC_RUNG;
-
-    if (errPct <= kRungMaxErrPct) {
-      freqByPair[p] = found;
-      add_known(found, (float)fixedAmp);
-      cal_report_set_pair_from_gap(p, g_lastFreqBisectGapUs, found, src);
-    } else {
-      // No convergio: usar el modelo y NO envenenar la interpolacion.
-      freqByPair[p] = fGuess;
-      cal_report_set_pair(p, errPct, CAL_SRC_FILLED);
-    }
-  }
-
-  // =========================================================================
-  // 6. SWEEP RUNGS OUTWARD (DOWNWARDS from Middle -> Pair 1)
-  // LOWEST NOTES ARE DONE LAST.
-  // =========================================================================
-  for (int p = startPairUp - 1; p >= 1; --p) {
-    if (calibrationCancelRequested) return false;
-    uint16_t fixedAmp = ampByPair[p];
-
-    float fGuess = freq_trace_guess(knownAmp, knownFreq, knownCount, (float)fixedAmp);
-    float fMax = (p == startPairUp - 1) ? anchorFreq : freqByPair[p + 1];
-    if (fGuess >= fMax || fGuess <= 0.0f) fGuess = fMax / 1.15f;
-
-    Serial.println((String)"  ---> Tuning Pair " + p + " @ ~" + fmt_freq(fGuess) + " Hz (AMP=" + fixedAmp + ")");
-
-    float found = find_freq_for_duty50(fixedAmp, fGuess, 1.30f, true);
-    if (found >= fMax || found <= 0.0f) found = fMax / 1.05f;
-
-    const float errPct = fabsf((float)duty_err_pct_from_gap(g_lastFreqBisectGapUs, found));
-    const uint8_t src  = (p == 1) ? CAL_SRC_MANUAL : CAL_SRC_RUNG;
-
-    if (errPct <= kRungMaxErrPct) {
-      freqByPair[p] = found;
-      add_known(found, (float)fixedAmp);
-      cal_report_set_pair_from_gap(p, g_lastFreqBisectGapUs, found, src);
-    } else {
-      freqByPair[p] = fGuess;
-      cal_report_set_pair(p, errPct, CAL_SRC_FILLED);
-    }
-  }
-
-  if (calibrationCancelRequested) return false;
-
-  for (int q = topPair + 1; q < numPairs; ++q) {
-    freqByPair[q] = 200000.0f; ampByPair[q] = DIV_COUNTER;
-    cal_report_set_pair(q, kCalDutyErrUnknown, CAL_SRC_SENTINEL);
-  }
-
-  // =========================================================================
-  // 7. PAIR 0 (AMP 0) MEASUREMENT OR EXTRAPOLATION
-  // =========================================================================
-  {
-    float maxF0 = freqByPair[1] * 0.95f; 
-    
-    // 1. Math Model to establish a highly accurate starting guess (or final value)
-    // 3-Point Quadratic Interpolation using Pairs 1, 2, and 3
-    float f0Est = quadraticInterpolation(
-      (float)ampByPair[1], freqByPair[1],
-      (float)ampByPair[2], freqByPair[2],
-      (float)ampByPair[3], freqByPair[3],
-      0.0f
-    );
-
-    // Fallback: If noise makes the parabola curve upwards or negative, use linear slope
-    if (f0Est <= 0.0f || f0Est > maxF0) {
-      float slope = (freqByPair[2] - freqByPair[1]) / (float)(ampByPair[2] - ampByPair[1]);
-      f0Est = freqByPair[1] - slope * (float)ampByPair[1];
-    }
-    
-    if (f0Est < 0.1f) f0Est = 0.1f; // Safe absolute floor
-    if (f0Est > maxF0) f0Est = maxF0;
-
-    // 2. Measure or Extrapolate based on the System Flag (autotuneAmp0Mode)
-    if (autotuneAmp0Mode != AMP0_MODE_CALC) {
-      Serial.println((String)"  ---> Probing Pair 0 (AMP=0) @ starting guess ~" + fmt_freq(f0Est) + " Hz");
-      
-      // Allow the bisection to search between 1.0 Hz and Pair 1
-      FreqSearchBounds f0Bounds = { 1.0f, freqByPair[1] * 0.98f };
-      
-      // DIRECT CALL: Bypasses the geometric prescan
-      float found = find_freq_for_duty50(0, f0Est, kBottomEndpointWindowRatio, true, &f0Bounds);
-      
-      float foundErr = duty_err_pct_from_gap(g_lastFreqBisectGapUs, found);
-      
-      // If we found a valid signal that isn't too close to Pair 1
-      if (found >= f0Bounds.loHz && found < freqByPair[1] && fabsf(foundErr) <= (kEndpointAcceptDutyPct * 2.0f)) {
-        cal_report_set_pair_from_gap(0, g_lastFreqBisectGapUs, found, CAL_SRC_ENDPOINT_AMP0);
-        f0Est = found;
-        Serial.println((String)"  ---> Locked Pair 0 @ " + fmt_freq(f0Est) + " Hz");
-      } else {
-        Serial.println((String)"  ---> Probe failed or timed out. Falling back to extrapolation.");
-        cal_report_set_pair(0, kCalDutyErrUnknown, CAL_SRC_FILLED);
+      // Window ≈ one geometric amp step once the grid exists; until then use
+      // the classic note interval ratio.
+      float found = find_freq_for_duty50((uint16_t)amp, fSeed,
+                                         calibration_interval_ratio(), true);
+      if (found <= 0.0f) {
+        Serial.println((String)"[FREQ_TRACE_BOOT] DCO=" + ctx.dcoIndex +
+                       " no signal at amp=" + amp + "; probe skipped");
+        continue;
       }
-    } else {
-      Serial.println((String)"  ---> Extrapolating Pair 0 (AMP=0) @ " + fmt_freq(f0Est) + " Hz");
-      cal_report_set_pair(0, kCalDutyErrUnknown, CAL_SRC_FILLED);
+      add_known(found, (float)amp);
+      Serial.println((String)"[FREQ_TRACE_BOOT] DCO=" + ctx.dcoIndex +
+                     " amp=" + amp + " freq=" + fmt_freq(found) +
+                     freq_trace_quality(g_lastFreqBisectGapUs, found,
+                                        g_lastFreqBisectProbes,
+                                        g_lastSettleChecks));
+    }
+  }
+
+  if (calibrationCancelRequested) {
+    return false;
+  }
+
+  // --- Geometric amp grid: A_L … DIV_COUNTER (last rung = full wrap) --------
+  const int32_t A_L = manualAmp;  // seed / lower bound (measured above when possible)
+  const int32_t A_H = (int32_t)DIV_COUNTER;
+  uint16_t gridAmp[nRungs];
+
+  if (A_L >= A_H) {
+    // Degenerate: only the wrap is usable.
+    for (int i = 0; i < nRungs - 1; ++i) {
+      int32_t fill = A_H - (nRungs - 1 - i);
+      gridAmp[i] = (uint16_t)((fill > 1) ? fill : 1);
+    }
+    gridAmp[nRungs - 1] = DIV_COUNTER;
+  } else {
+    const float ratio = powf((float)A_H / (float)A_L, 1.0f / (float)(nRungs - 1));
+    for (int k = 0; k < nRungs; ++k) {
+      int32_t a = (int32_t)lroundf((float)A_L * powf(ratio, (float)k));
+      if (a < 1) a = 1;
+      if (a > (int32_t)DIV_COUNTER) a = (int32_t)DIV_COUNTER;
+      gridAmp[k] = (uint16_t)a;
+    }
+    gridAmp[nRungs - 1] = DIV_COUNTER;  // force last rung = wrap (never +1)
+  }
+
+  // Strictly increasing below the last rung; last stays DIV_COUNTER.
+  for (int k = 1; k < nRungs - 1; ++k) {
+    if (gridAmp[k] <= gridAmp[k - 1]) {
+      uint32_t next = (uint32_t)gridAmp[k - 1] + 1u;
+      if (next >= (uint32_t)DIV_COUNTER) {
+        next = (uint32_t)DIV_COUNTER - 1u;
+      }
+      gridAmp[k] = (uint16_t)next;
+    }
+    if (gridAmp[k] >= DIV_COUNTER) {
+      gridAmp[k] = (uint16_t)(DIV_COUNTER - 1u);
+    }
+  }
+  // Re-walk if clamping broke mono near the top.
+  for (int k = nRungs - 2; k >= 1; --k) {
+    if (gridAmp[k] >= gridAmp[k + 1]) {
+      uint32_t prev = (uint32_t)gridAmp[k + 1] - 1u;
+      if (prev < 1u) prev = 1u;
+      if (prev <= gridAmp[k - 1]) {
+        prev = (uint32_t)gridAmp[k - 1] + 1u;
+      }
+      if (prev >= (uint32_t)DIV_COUNTER) {
+        prev = (uint32_t)DIV_COUNTER - 1u;
+      }
+      gridAmp[k] = (uint16_t)prev;
+    }
+  }
+  gridAmp[nRungs - 1] = DIV_COUNTER;
+
+  // Nearest-replace ampComp440 into the open rungs (not the last / wrap rung),
+  // unless the anchor itself is DIV_COUNTER.
+  {
+    const uint16_t a440 = anchorAmp;
+    int best = 0;
+    uint16_t bestDist = 0xFFFFu;
+    const int replaceLast = (a440 == DIV_COUNTER) ? (nRungs - 1) : (nRungs - 2);
+    for (int k = 0; k <= replaceLast; ++k) {
+      const uint16_t d = (gridAmp[k] > a440) ? (gridAmp[k] - a440)
+                                             : (a440 - gridAmp[k]);
+      if (d < bestDist) {
+        bestDist = d;
+        best = k;
+      }
+    }
+    if (a440 >= 1 && a440 <= DIV_COUNTER) {
+      gridAmp[best] = a440;
+      // Restore mono around the replaced slot.
+      for (int k = best + 1; k < nRungs - 1; ++k) {
+        if (gridAmp[k] <= gridAmp[k - 1]) {
+          uint32_t next = (uint32_t)gridAmp[k - 1] + 1u;
+          if (next >= (uint32_t)DIV_COUNTER) next = (uint32_t)DIV_COUNTER - 1u;
+          gridAmp[k] = (uint16_t)next;
+        }
+      }
+      for (int k = best - 1; k >= 0; --k) {
+        if (gridAmp[k] >= gridAmp[k + 1]) {
+          uint32_t prev = (uint32_t)gridAmp[k + 1] - 1u;
+          if (prev < 1u) prev = 1u;
+          gridAmp[k] = (uint16_t)prev;
+        }
+      }
+      gridAmp[nRungs - 1] = DIV_COUNTER;
+    }
+  }
+
+  const float ampStepRatio = (A_L > 0 && A_H > A_L)
+    ? powf((float)A_H / (float)A_L, 1.0f / (float)(nRungs - 1))
+    : calibration_interval_ratio();
+  // Search window: one geometric step, floored at the manual-note window.
+  float gridWindow = ampStepRatio;
+  if (gridWindow < kManualNoteWindowRatio) {
+    gridWindow = kManualNoteWindowRatio;
+  }
+
+  // Approximate cents/step (f∝A) — logged only; CAL_REPORT uses amp-grid label.
+  const float stepCents = 1200.0f * log2f(fmaxf(ampStepRatio, 1.0001f));
+
+  // Index of the grid amp nearest the 440 Hz anchor — measure ups from here.
+  int anchorIdx = 0;
+  {
+    uint16_t bestDist = 0xFFFFu;
+    for (int k = 0; k < nRungs; ++k) {
+      const uint16_t d = (gridAmp[k] > anchorAmp) ? (gridAmp[k] - anchorAmp)
+                                                  : (anchorAmp - gridAmp[k]);
+      if (d < bestDist) {
+        bestDist = d;
+        anchorIdx = k;
+      }
+    }
+  }
+  calReportAnchorPair = firstRung + anchorIdx;
+
+  Serial.println((String)"[FREQ_TRACE] DCO=" + ctx.dcoIndex +
+                 " amp-grid A_L=" + A_L + " A_H=" + A_H +
+                 " rungs=" + nRungs + " stepRatio=" + ampStepRatio +
+                 " ~" + stepCents + " cents anchorIdx=" + anchorIdx +
+                 " ampComp440=" + anchorAmp +
+                 " lastRungAmp=" + gridAmp[nRungs - 1]);
+
+  for (int k = 0; k < nRungs; ++k) {
+    ampByPair[firstRung + k] = gridAmp[k];
+  }
+
+  // Measure one grid amp: seed freq-for-amp, then duty50 search. Amp is never
+  // changed (no retry_rung). Last rung uses the full-amp seed helpers + FINE.
+  auto measure_grid_amp = [&](int k) -> bool {
+    if (calibrationCancelRequested) {
+      return false;
+    }
+    const int pair = firstRung + k;
+    const uint16_t amp = gridAmp[k];
+    float fSeed = freq_trace_guess(knownAmp, knownFreq, knownCount, (float)amp);
+    float window = gridWindow;
+    bool useFine = false;
+    if (amp == DIV_COUNTER) {
+      useFine = (calibrationPrecision != CAL_PRECISION_FAST);
+      const float fPower = freq_trace_power_seed(knownFreq, knownAmp, knownCount,
+                                                 (float)DIV_COUNTER);
+      const float fQuad  = freq_trace_guess(knownAmp, knownFreq, knownCount,
+                                            (float)DIV_COUNTER);
+      fSeed = (fPower > 0.0f) ? fPower : fQuad;
+      if (fPower > 0.0f && fQuad > 0.0f) {
+        const float disagreeCents = fabsf(1200.0f * log2f(fQuad / fPower));
+        if (disagreeCents > kEndpointSeedAgreeCents) {
+          fSeed = fminf(fPower, fQuad);
+        }
+      }
+      window = kTopEndpointWindowRatio;
+      if (fSeed <= 0.0f && knownCount > 0) {
+        // Fall back: scale from highest known amp.
+        int iMax = 0;
+        for (int i = 1; i < knownCount; ++i) {
+          if (knownAmp[i] > knownAmp[iMax]) iMax = i;
+        }
+        if (knownAmp[iMax] > 0.0f) {
+          fSeed = knownFreq[iMax] * ((float)DIV_COUNTER / knownAmp[iMax]);
+        }
+      }
+    }
+    if (fSeed <= 0.0f) {
+      fSeed = note_to_freq(manual_cal_reference_note) *
+              ((float)amp / fmaxf((float)anchorAmp, 1.0f));
     }
 
-    freqByPair[0] = f0Est;
-    ampByPair[0]  = 0;
+    float found;
+    {
+      CalPrecisionOverride fineForTop(
+        useFine ? CAL_PRECISION_FINE : calibrationPrecision);
+      found = find_freq_for_duty50(amp, fSeed, window, true);
+      if (!(found > 0.0f) && amp == DIV_COUNTER && !calibrationCancelRequested) {
+        // One retry with a wider window from the previous rung's freq.
+        float fRetry = fSeed;
+        if (k > 0 && freqByPair[firstRung + k - 1] > 0.0f) {
+          fRetry = freqByPair[firstRung + k - 1] * ampStepRatio;
+        }
+        found = find_freq_for_duty50(amp, fRetry, kBottomEndpointWindowRatio, true);
+      }
+    }
+    if (calibrationCancelRequested) {
+      return false;
+    }
+    if (!(found > 0.0f)) {
+      Serial.println((String)"[FREQ_TRACE_GUARD] DCO=" + ctx.dcoIndex +
+                     " no signal at grid amp=" + amp + " pair=" + pair +
+                     "; aborting (previous table kept)");
+      return false;
+    }
+    // Keep table mono in frequency if a noisy top reading undershoots.
+    if (k > 0 && found <= freqByPair[firstRung + k - 1]) {
+      found = freqByPair[firstRung + k - 1] * fmaxf(ampStepRatio, 1.001f);
+      Serial.println((String)"[FREQ_TRACE_GUARD] DCO=" + ctx.dcoIndex +
+                     " pair=" + pair + " freq clamped above previous for mono");
+    }
+
+    freqByPair[pair] = found;
+    ampByPair[pair]  = amp;  // exactly the grid amp (DIV_COUNTER on last)
+    add_known(found, (float)amp);
+
+    const uint8_t src = (amp == DIV_COUNTER) ? (uint8_t)CAL_SRC_ENDPOINT_FULL
+                      : (amp == anchorAmp)   ? (uint8_t)CAL_SRC_ANCHOR
+                                             : (uint8_t)CAL_SRC_RUNG;
+    cal_report_set_pair_from_gap(pair, g_lastFreqBisectGapUs, found, src);
+    Serial.println((String)"[FREQ_TRACE] DCO=" + ctx.dcoIndex +
+                   " pair=" + pair + " amp=" + amp +
+                   " freq=" + fmt_freq(found) +
+                   freq_trace_quality(g_lastFreqBisectGapUs, found,
+                                      g_lastFreqBisectProbes,
+                                      g_lastSettleChecks));
+    return true;
+  };
+
+  // Ups from near-440 toward DIV_COUNTER, then lows toward A_L.
+  for (int k = anchorIdx; k < nRungs; ++k) {
+    if (!measure_grid_amp(k)) {
+      return false;
+    }
+  }
+  for (int k = anchorIdx - 1; k >= 0; --k) {
+    if (!measure_grid_amp(k)) {
+      return false;
+    }
   }
 
-  // =========================================================================
-  // 8. COMMIT TO BUFFER & SANITY CHECK
-  // =========================================================================
-  ctx.calibrationData[0] = (uint32_t)(freqByPair[0] * 100.0f);
-  ctx.calibrationData[1] = 0;
-  for (int p = 1; p < numPairs; ++p) {
+  // No sentinel: lastRung already holds the measured DIV_COUNTER point.
+  ampByPair[lastRung] = DIV_COUNTER;
+
+  if (calibrationCancelRequested) {
+    return false;
+  }
+
+  // --- Pair 0: amp comp 0 (store floor 0.1 Hz) ------------------------------
+  const float firstPairHz = freqByPair[firstRung];
+  const FreqSearchBounds f0Bounds = amp0_search_band(firstPairHz);
+  const float            f0FloorHz = f0Bounds.loHz;
+  const float            f0CeilHz  = f0Bounds.hiHz;
+
+  float f0Model = amp0_fit_freq(knownAmp, knownFreq, knownCount);
+  if (!(f0Model > 0.0f)) {
+    f0Model = freq_trace_guess(knownAmp, knownFreq, knownCount, 0.0f);
+  }
+
+  float f0Est = f0Model;
+  const bool amp0Calc = (autotuneAmp0Mode == AMP0_MODE_CALC) ||
+                        (calibrationPrecision == CAL_PRECISION_FAST);
+  if (amp0Calc) {
+    if (!(f0Est > 0.0f)) f0Est = sqrtf(f0FloorHz * f0CeilHz);
+    if (f0Est < kAmp0StoreFloorHz) f0Est = kAmp0StoreFloorHz;
+    if (f0Est > f0CeilHz) f0Est = f0CeilHz;
+    cal_report_set_pair(0, kCalDutyErrUnknown, CAL_SRC_FILLED);
+    Serial.println((String)"[FREQ_TRACE] DCO=" + ctx.dcoIndex +
+                   " bottom endpoint calculated: " + fmt_freq(f0Est) +
+                   " Hz (amp-0 hunt skipped, " +
+                   ((calibrationPrecision == CAL_PRECISION_FAST)
+                      ? "FAST run"
+                      : "CALC mode; cmd 40 to measure") + ")");
+  } else {
+    {
+      const float raw = f0Est;
+      if (!(f0Est > 0.0f)) {
+        f0Est = sqrtf(f0FloorHz * f0CeilHz);
+      } else if (f0Est < f0FloorHz) {
+        f0Est = f0FloorHz;
+      } else if (f0Est > f0CeilHz) {
+        f0Est = f0CeilHz;
+      }
+      if (f0Est != raw) {
+        Serial.println((String)"[FREQ_TRACE] DCO=" + ctx.dcoIndex +
+                       " bottom endpoint seed " + fmt_freq(raw) + " -> " +
+                       fmt_freq(f0Est) + " Hz (band " + f0FloorHz + ".." +
+                       f0CeilHz + ")");
+      }
+    }
+    {
+      float found = measure_lowest_freq_at_amp0(f0Est, &f0Bounds);
+      const float foundErr = duty_err_pct_from_gap(g_lastFreqBisectGapUs, found);
+      if (found >= f0FloorHz && found <= f0CeilHz &&
+          fabsf(foundErr) <= kEndpointAcceptDutyPct) {
+        cal_report_set_pair_from_gap(0, g_lastFreqBisectGapUs, found,
+                                     CAL_SRC_ENDPOINT_AMP0);
+        Serial.println((String)"[FREQ_TRACE] DCO=" + ctx.dcoIndex +
+                       " bottom endpoint amp=0 freq=" + fmt_freq(found) +
+                       freq_trace_quality(g_lastFreqBisectGapUs, found,
+                                          g_lastFreqBisectProbes,
+                                          g_lastSettleChecks) +
+                       " (seed=" + f0Est + ")");
+        f0Est = found;
+      } else {
+        float stored = g_lastAmp0ScanSeedHz;
+        const char *srcName = "scan secant";
+        if (!(stored > 0.0f)) {
+          stored = f0Model;
+          srcName = "model estimate";
+        }
+        if (!(stored > 0.0f)) stored = f0Est;
+        if (stored < kAmp0StoreFloorHz) stored = kAmp0StoreFloorHz;
+        if (stored > f0CeilHz) stored = f0CeilHz;
+        f0Est = stored;
+        cal_report_set_pair(0, kCalDutyErrUnknown, CAL_SRC_FILLED);
+        Serial.println((String)"[FREQ_TRACE_GUARD] DCO=" + ctx.dcoIndex +
+                       " bottom endpoint rejected: best " +
+                       ((found > 0.0f) ? fmt_freq(found) : String("n/a")) +
+                       " Hz; storing the " + srcName + " " + fmt_freq(f0Est));
+      }
+    }
+  }
+  if (f0Est < kAmp0StoreFloorHz) {
+    f0Est = kAmp0StoreFloorHz;
+  }
+  freqByPair[0] = f0Est;
+  ampByPair[0]  = 0;
+
+  // --- Emit (hard clamp: never DIV_COUNTER+1; last pair owns full scale) ----
+  ampByPair[lastRung] = DIV_COUNTER;
+  for (int p = 1; p < lastRung; ++p) {
+    if (ampByPair[p] >= DIV_COUNTER) {
+      ampByPair[p] = (uint16_t)(DIV_COUNTER - 1u);
+    }
+  }
+  for (int p = 0; p < numPairs; ++p) {
+    uint32_t a = ampByPair[p];
+    if (a > (uint32_t)DIV_COUNTER) {
+      a = (uint32_t)DIV_COUNTER;
+    }
     ctx.calibrationData[2 * p]     = (uint32_t)(freqByPair[p] * 100.0f);
-    ctx.calibrationData[2 * p + 1] = ampByPair[p];
+    ctx.calibrationData[2 * p + 1] = a;
   }
 
-  return cal_table_is_monotonic(ctx.calibrationData, numPairs, ctx.dcoIndex, "FREQ_TRACE_ERROR");
+  return cal_table_is_monotonic(ctx.calibrationData, numPairs, ctx.dcoIndex,
+                                "FREQ_TRACE_ERROR");
 }
+
 // =============================================================================
 // Calibration Routine C: Fine Table Refinement
 // =============================================================================

@@ -42,6 +42,7 @@ float calPointDutyErrPct[kCalReportPairs];
 uint8_t calPointSource[kCalReportPairs];
 int calReportLadderInterval = 0;
 int calReportAnchorPair = -1;
+bool calReportAmpGrid = false;
 uint32_t calRunProbes = 0;
 unsigned long calRunStartMs = 0;
 
@@ -1035,6 +1036,7 @@ void cal_report_reset() {
   }
   calReportLadderInterval = 0;
   calReportAnchorPair = -1;
+  calReportAmpGrid = false;
   calRunProbes = 0;
   calRunStartMs = millis();
 }
@@ -1098,7 +1100,9 @@ void print_calibration_report(uint8_t dcoIndex, const uint32_t *data) {
            : autotune_amp_method_name(autotuneAmpMethod)) +
       " precision=" + calibration_precision_name(calibrationPrecision) +
       " search=" + autotune_search_mode_name(autotuneSearchMode);
-  if (calReportLadderInterval > 0) {
+  if (calReportAmpGrid) {
+    header += " amp-grid";
+  } else if (calReportLadderInterval > 0) {
     header += (String) " ladder=" + calReportLadderInterval + " semitones";
   }
   if (calReportAnchorPair >= 0) {
@@ -1694,7 +1698,13 @@ void DCO_calibration() {
       if (fine) {
         tableOk = refine_DCO_amp_table(ctx);
       } else if (autotuneAmpMethod == AMP_METHOD_FREQ_TRACE) {
-        tableOk = calibrate_DCO_freq_trace(ctx);
+        // Linker canary: undefined if search_impl is the old freq-ladder TU.
+        if (kFreqTraceAmpGeomGridBuilder != kFreqTraceAmpGeomGridMagicExpected) {
+          Serial.println("[FREQ_TRACE_GUARD] wrong builder magic — stale search_impl linked");
+          tableOk = false;
+        } else {
+          tableOk = calibrate_DCO_freq_trace(ctx);
+        }
       } else {
         cal_report_set_pair(0, kCalDutyErrUnknown, CAL_SRC_FILLED);
         cal_report_set_pair(1, kCalDutyErrUnknown, CAL_SRC_MANUAL);
