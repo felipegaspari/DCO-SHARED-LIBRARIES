@@ -1456,14 +1456,57 @@ bool calibrate_DCO_freq_trace(DCOCalibrationContext& ctx) {
     (void)storedAmp;
   }
 
-  // Manual baseline amp from manual calibration (trimpot / offset). Pair 1 amp
-  // is exactly this value — never invent or nearest-replace it. Freq at this
-  // amp is measured later on the downward pass (no early FREQ_TRACE_MANUAL).
-  int32_t manualAmp = (int32_t)ctx.initManualAmpByOsc[ctx.dcoIndex] +
-                      (int32_t)ctx.manualOffsetByOsc[ctx.dcoIndex];
+  // Manual-cal low anchor (what the panel/FS actually write for the low stage):
+  //   amp  = initManualAmpCompCalibrationVal + manualCalibrationOffset
+  //          (LittleFS ManualOffset / PARAM_MANUAL_CALIBRATION_OFFSET)
+  //   freq = note played in that stage (manual_DCO_calibration_start_note)
+  // Do NOT re-hunt pair 1 — that invented ~10 Hz at bare preset amp 45.
+  const int16_t manOff = ctx.manualOffsetByOsc[ctx.dcoIndex];
+  const uint16_t initAmp = ctx.initManualAmpByOsc[ctx.dcoIndex];
+  int32_t offsetAmp = (int32_t)initAmp + (int32_t)manOff;
+  const float nominalHz = note_to_freq(manual_DCO_calibration_start_note);
+
+  const int vtBase = (int)ctx.dcoIndex * (int)chanLevelVoiceDataSize;
+  const float storedHz =
+    (float)freq_to_amp_comp_array[vtBase + 2 * firstRung] / 100.0f;
+  const int32_t storedAmp = freq_to_amp_comp_array[vtBase + 2 * firstRung + 1];
+  const bool storedFreqOk =
+    (nominalHz > 0.0f) &&
+    (storedHz > nominalHz * 0.8f) &&
+    (storedHz < nominalHz * 1.25f);
+  const bool storedAmpOk =
+    (storedAmp > 0) &&
+    (storedAmp < (int32_t)anchorAmp) &&
+    (storedAmp < (int32_t)DIV_COUNTER);
+
+  int32_t manualAmp = offsetAmp;
+  float manualFreq = nominalHz;
+  const char *manualSrc = "ManualOffset+note";
+  if (manOff != 0) {
+    manualAmp = offsetAmp;
+    manualFreq = (storedFreqOk && storedAmp == offsetAmp) ? storedHz : nominalHz;
+    manualSrc = "ManualOffset";
+  } else if (storedAmpOk && storedFreqOk &&
+             storedAmp != (int32_t)initManualAmpCompCalibrationValPreset) {
+    // Offset is 0/unset but voiceTables pair 1 still holds a prior manual point.
+    manualAmp = storedAmp;
+    manualFreq = storedHz;
+    manualSrc = "voiceTables.pair1";
+  } else if (storedAmpOk && storedFreqOk) {
+    manualAmp = offsetAmp;
+    manualFreq = storedHz;
+    manualSrc = "preset+tableFreq";
+  }
+
   if (manualAmp < 1) manualAmp = 1;
   if (manualAmp >= (int32_t)anchorAmp) manualAmp = (int32_t)anchorAmp - 1;
   if (manualAmp < 1) manualAmp = 1;
+
+  Serial.println((String)"[FREQ_TRACE] DCO=" + ctx.dcoIndex +
+                 " manual-low-anchor src=" + manualSrc +
+                 " init=" + initAmp + " offset=" + manOff +
+                 " amp=" + manualAmp + " freq=" + fmt_freq(manualFreq) +
+                 " (no re-search)");
 
   // --- Bootstrap cluster (model only; stay above the manual baseline) -------
   {
@@ -1636,19 +1679,29 @@ bool calibrate_DCO_freq_trace(DCOCalibrationContext& ctx) {
   for (int k = 0; k < nRungs; ++k) {
     ampByPair[firstRung + k] = gridAmp[k];
   }
-  // Pair 1 amp is the manually set baseline — pin it before measuring.
-  ampByPair[firstRung] = (uint16_t)manualAmp;
+  // Pair 1 = manual-cal low anchor (amp+freq). Never re-search this rung.
   gridAmp[0] = (uint16_t)manualAmp;
+  ampByPair[firstRung] = (uint16_t)manualAmp;
+  freqByPair[firstRung] = manualFreq;
+  add_known(manualFreq, (float)manualAmp);
+  cal_report_set_pair(firstRung, kCalDutyErrUnknown, CAL_SRC_MANUAL);
+  Serial.println((String)"[FREQ_TRACE] DCO=" + ctx.dcoIndex +
+                 " pair=" + firstRung + " amp=" + manualAmp +
+                 " manual freq=" + fmt_freq(manualFreq) +
+                 " (pinned low-anchor, not searched)");
 
   // Measure one grid amp: seed freq-for-amp, then duty50 search. Amp is never
   // changed (no retry_rung). Last rung uses the full-amp seed helpers + FINE.
+  // Pair 1 (k==0) is already pinned — callers must not invoke this for k==0.
   auto measure_grid_amp = [&](int k) -> bool {
     if (calibrationCancelRequested) {
       return false;
     }
+    if (k <= 0) {
+      return true;  // pair 1 already pinned from manual cal
+    }
     const int pair = firstRung + k;
-    // Pair 1: always the manual calibration amp (never a guessed replacement).
-    const uint16_t amp = (k == 0) ? (uint16_t)manualAmp : gridAmp[k];
+    const uint16_t amp = gridAmp[k];
     float fSeed = freq_trace_guess(knownAmp, knownFreq, knownCount, (float)amp);
     float window = gridWindow;
     bool useFine = false;
@@ -1716,15 +1769,12 @@ bool calibrate_DCO_freq_trace(DCOCalibrationContext& ctx) {
     ampByPair[pair]  = amp;  // exactly the grid amp (DIV_COUNTER on last)
     add_known(found, (float)amp);
 
-    // Pair 1 (first grid rung / A_L) is the designated low-frequency anchor.
     const uint8_t src = (amp == DIV_COUNTER) ? (uint8_t)CAL_SRC_ENDPOINT_FULL
-                      : (pair == firstRung)  ? (uint8_t)CAL_SRC_MANUAL
                       : (amp == anchorAmp)   ? (uint8_t)CAL_SRC_ANCHOR
                                              : (uint8_t)CAL_SRC_RUNG;
     cal_report_set_pair_from_gap(pair, g_lastFreqBisectGapUs, found, src);
     Serial.println((String)"[FREQ_TRACE] DCO=" + ctx.dcoIndex +
                    " pair=" + pair + " amp=" + amp +
-                   ((pair == firstRung) ? " manual" : "") +
                    " freq=" + fmt_freq(found) +
                    freq_trace_quality(g_lastFreqBisectGapUs, found,
                                       g_lastFreqBisectProbes,
@@ -1732,20 +1782,24 @@ bool calibrate_DCO_freq_trace(DCOCalibrationContext& ctx) {
     return true;
   };
 
-  // Ups from near-440 toward DIV_COUNTER, then lows toward A_L.
-  for (int k = anchorIdx; k < nRungs; ++k) {
+  // Ups from near-440 toward DIV_COUNTER, then lows toward pair 2.
+  // Pair 1 stays the pinned manual-cal point (never searched).
+  const int upStart = (anchorIdx < 1) ? 1 : anchorIdx;
+  for (int k = upStart; k < nRungs; ++k) {
     if (!measure_grid_amp(k)) {
       return false;
     }
   }
-  for (int k = anchorIdx - 1; k >= 0; --k) {
+  for (int k = upStart - 1; k >= 1; --k) {
     if (!measure_grid_amp(k)) {
       return false;
     }
   }
 
-  // Pin pair 1 to the manual baseline amp after downs (freq already measured).
+  // Re-pin pair 1 after grid measure (guards against any mono side effects).
   ampByPair[firstRung] = (uint16_t)manualAmp;
+  freqByPair[firstRung] = manualFreq;
+  cal_report_set_pair(firstRung, kCalDutyErrUnknown, CAL_SRC_MANUAL);
 
   // No sentinel: lastRung already holds the measured DIV_COUNTER point.
   ampByPair[lastRung] = DIV_COUNTER;
