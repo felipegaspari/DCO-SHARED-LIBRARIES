@@ -1386,7 +1386,8 @@ bool calibrate_DCO_freq_trace(DCOCalibrationContext& ctx) {
     float target440 = note_to_freq(manual_cal_reference_note);
     uint16_t storedAmp = anchorAmp;
     float cents = 1200.0f * log2f(anchorFreq / target440);
-    int tries = cal_precision().anchorTries;
+    // freq_trace_guess() necesita al menos 2 puntos para interpolar.
+    int tries = (knownCount >= 2) ? cal_precision().anchorTries : 0;
 
     for (int attempt = 0; attempt < tries && fabsf(anchorFreq - target440) > 0.1f; ++attempt) {
       if (calibrationCancelRequested) return false;
@@ -1423,16 +1424,32 @@ bool calibrate_DCO_freq_trace(DCOCalibrationContext& ctx) {
     manualAmp = (uint16_t)manualAmp32;
   }
 
-  ampByPair[1]  = manualAmp;
-  float rTotal = powf((float)DIV_COUNTER / (float)manualAmp, 1.0f / (float)(topPair - 1));
-  for (int p = 2; p < topPair; ++p) {
-    ampByPair[p] = (uint16_t)lroundf((float)manualAmp * powf(rTotal, (float)(p - 1)));
+  ampByPair[1] = manualAmp;
+
+  // Par donde cae el ancla de 440 Hz, derivado de las notas de la escalera.
+  int anchorPair = 1 + (int)lroundf(
+      (float)(manual_cal_reference_note - manual_DCO_calibration_start_note) /
+      (float)calibration_note_interval);
+  if (anchorPair < 2) anchorPair = 2;
+  if (anchorPair > topPair) anchorPair = topPair;
+
+  // Razon derivada de los DOS puntos manuales (nota grave y 440),
+  // no de un DIV_COUNTER arbitrario.
+  float rTotal = powf((float)anchorAmp / (float)manualAmp,
+                      1.0f / (float)(anchorPair - 1));
+
+  for (int p = 2; p <= topPair; ++p) {
+    float a = (float)manualAmp * powf(rTotal, (float)(p - 1));
+    if (a > (float)DIV_COUNTER) a = (float)DIV_COUNTER;
+    ampByPair[p] = (uint16_t)lroundf(a);
     if (ampByPair[p] <= ampByPair[p - 1]) ampByPair[p] = ampByPair[p - 1] + 1;
   }
-  ampByPair[topPair] = DIV_COUNTER;
+
+  // El peldano del ancla es exactamente la medicion manual.
+  ampByPair[anchorPair] = anchorAmp;
 
   calReportLadderInterval = calibration_note_interval;
-  calReportAnchorPair     = -1;
+  calReportAnchorPair     = anchorPair;
 
   int startPairUp = 2;
   for (int p = 2; p <= topPair; ++p) {
@@ -1462,24 +1479,34 @@ bool calibrate_DCO_freq_trace(DCOCalibrationContext& ctx) {
   // =========================================================================
   // 5. SWEEP RUNGS OUTWARD (UPWARDS from Middle -> Pair 20)
   // =========================================================================
+  // Tolerancia para aceptar un par como medido de verdad.
+  constexpr float kRungMaxErrPct = 1.0f;
+
   for (int p = startPairUp; p <= topPair; ++p) {
     if (calibrationCancelRequested) return false;
     uint16_t fixedAmp = ampByPair[p];
 
     float fGuess = freq_trace_guess(knownAmp, knownFreq, knownCount, (float)fixedAmp);
     float fMin = (p == startPairUp) ? anchorFreq : freqByPair[p - 1];
-    if (fGuess <= fMin) fGuess = fMin * 1.15f; 
+    if (fGuess <= fMin) fGuess = fMin * 1.15f;
 
     Serial.println((String)"  ---> Tuning Pair " + p + " @ ~" + fmt_freq(fGuess) + " Hz (AMP=" + fixedAmp + ")");
 
     float found = find_freq_for_duty50(fixedAmp, fGuess, 1.30f, true);
     if (found <= fMin) found = fMin * 1.05f;
 
-    freqByPair[p] = found;
-    add_known(found, (float)fixedAmp);
+    const float errPct = fabsf((float)duty_err_pct_from_gap(g_lastFreqBisectGapUs, found));
+    const uint8_t src  = (p == topPair) ? CAL_SRC_ENDPOINT_FULL : CAL_SRC_RUNG;
 
-    uint8_t src = (p == topPair) ? CAL_SRC_ENDPOINT_FULL : CAL_SRC_RUNG;
-    cal_report_set_pair_from_gap(p, g_lastFreqBisectGapUs, found, src);
+    if (errPct <= kRungMaxErrPct) {
+      freqByPair[p] = found;
+      add_known(found, (float)fixedAmp);
+      cal_report_set_pair_from_gap(p, g_lastFreqBisectGapUs, found, src);
+    } else {
+      // No convergio: usar el modelo y NO envenenar la interpolacion.
+      freqByPair[p] = fGuess;
+      cal_report_set_pair(p, errPct, CAL_SRC_FILLED);
+    }
   }
 
   // =========================================================================
@@ -1492,18 +1519,24 @@ bool calibrate_DCO_freq_trace(DCOCalibrationContext& ctx) {
 
     float fGuess = freq_trace_guess(knownAmp, knownFreq, knownCount, (float)fixedAmp);
     float fMax = (p == startPairUp - 1) ? anchorFreq : freqByPair[p + 1];
-    if (fGuess >= fMax || fGuess <= 0.0f) fGuess = fMax / 1.15f; 
+    if (fGuess >= fMax || fGuess <= 0.0f) fGuess = fMax / 1.15f;
 
     Serial.println((String)"  ---> Tuning Pair " + p + " @ ~" + fmt_freq(fGuess) + " Hz (AMP=" + fixedAmp + ")");
 
     float found = find_freq_for_duty50(fixedAmp, fGuess, 1.30f, true);
     if (found >= fMax || found <= 0.0f) found = fMax / 1.05f;
 
-    freqByPair[p] = found;
-    add_known(found, (float)fixedAmp);
+    const float errPct = fabsf((float)duty_err_pct_from_gap(g_lastFreqBisectGapUs, found));
+    const uint8_t src  = (p == 1) ? CAL_SRC_MANUAL : CAL_SRC_RUNG;
 
-    uint8_t src = (p == 1) ? CAL_SRC_MANUAL : CAL_SRC_RUNG;
-    cal_report_set_pair_from_gap(p, g_lastFreqBisectGapUs, found, src);
+    if (errPct <= kRungMaxErrPct) {
+      freqByPair[p] = found;
+      add_known(found, (float)fixedAmp);
+      cal_report_set_pair_from_gap(p, g_lastFreqBisectGapUs, found, src);
+    } else {
+      freqByPair[p] = fGuess;
+      cal_report_set_pair(p, errPct, CAL_SRC_FILLED);
+    }
   }
 
   if (calibrationCancelRequested) return false;
