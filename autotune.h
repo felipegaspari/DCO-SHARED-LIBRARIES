@@ -241,6 +241,9 @@ extern float calPointDutyErrPct[kCalReportPairs];
 extern uint8_t calPointSource[kCalReportPairs];
 extern int calReportLadderInterval;
 extern int calReportAnchorPair;
+// True when the last FREQ_TRACE build used the geometric amp-grid builder
+// (not the obsolete freq-spaced ladder). Drives the CAL_REPORT "amp-grid" label.
+extern bool calReportAmpGrid;
 extern uint32_t calRunProbes;
 extern unsigned long calRunStartMs;
 
@@ -511,6 +514,16 @@ void print_calibration_report(uint8_t dcoIndex, const uint32_t *data);
 
 double compute_gap_tolerance_for_freq(double freqHz, double dutyErrorFraction);
 void calibrate_DCO(DCOCalibrationContext &ctx, double dutyErrorFraction);
+
+// Implemented only by the geometric FREQ_TRACE builder (autotune_search_impl.h).
+// Referenced from the FREQ_TRACE call site so a stale search TU cannot link.
+extern const uint32_t kFreqTraceAmpGeomGridBuilder;
+constexpr uint32_t kFreqTraceAmpGeomGridMagicExpected = 0x414D4747u;  // 'AMGG'
+
+// FREQ_TRACE amp-comp calibration: geometric amp-comp grid from the manual
+// baseline through DIV_COUNTER (last rung), measuring frequency at duty 50% on
+// each fixed amp. Returns false if the resulting table failed the monotonicity
+// check (caller must then skip persisting it).
 bool calibrate_DCO_freq_trace(DCOCalibrationContext &ctx);
 bool refine_DCO_amp_table(DCOCalibrationContext &ctx);
 
