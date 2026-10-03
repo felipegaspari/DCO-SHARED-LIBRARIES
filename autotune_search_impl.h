@@ -1400,33 +1400,14 @@ bool calibrate_DCO_freq_trace(DCOCalibrationContext& ctx) {
                  freq_trace_quality(anchorGapUs, anchorFreq,
                                     g_lastFreqBisectProbes, g_lastSettleChecks));
 
-  // --- Manual trim seed (model + A_L for the geometric grid) ---------------
+  // A_L = manual baseline amp (geometric-grid lower bound only). Pair 1 is
+  // measured later on the downward pass as the low-frequency anchor, seeded
+  // from the model after ups — do not hunt A_L here (avoids a slow early
+  // FREQ_TRACE_MANUAL from ~C0 before the upward grid).
   int32_t manualAmp = (int32_t)ctx.initManualAmpByOsc[ctx.dcoIndex] +
                       (int32_t)ctx.manualOffsetByOsc[ctx.dcoIndex];
   if (manualAmp < 1) manualAmp = 1;
   if (manualAmp > (int32_t)DIV_COUNTER) manualAmp = (int32_t)DIV_COUNTER;
-  {
-    const float nominalHz = note_to_freq(manual_DCO_calibration_start_note);
-    float found = find_freq_for_duty50(
-      (uint16_t)manualAmp, nominalHz, kManualNoteWindowRatio, true);
-    if (calibrationCancelRequested) {
-      return false;
-    }
-    if (found > 0.0f) {
-      add_known(found, (float)manualAmp);
-      const float cents = 1200.0f * log2f(found / nominalHz);
-      Serial.println((String)"[FREQ_TRACE_MANUAL] DCO=" + ctx.dcoIndex +
-                     " amp=" + manualAmp + " freq=" + fmt_freq(found) +
-                     " nominal=" + nominalHz + " dev=" + cents + " cents" +
-                     freq_trace_quality(g_lastFreqBisectGapUs, found,
-                                        g_lastFreqBisectProbes,
-                                        g_lastSettleChecks));
-    } else {
-      Serial.println((String)"[FREQ_TRACE_MANUAL] DCO=" + ctx.dcoIndex +
-                     " no signal at manual trim amp=" + manualAmp +
-                     " (nominal=" + nominalHz + "); continuing without it");
-    }
-  }
 
   // --- Re-anchor at 440 Hz --------------------------------------------------
   {
@@ -1530,7 +1511,7 @@ bool calibrate_DCO_freq_trace(DCOCalibrationContext& ctx) {
   }
 
   // --- Geometric amp grid: A_L … DIV_COUNTER (last rung = full wrap) --------
-  const int32_t A_L = manualAmp;  // seed / lower bound (measured above when possible)
+  const int32_t A_L = manualAmp;  // lower bound; pair 1 measured on downs as low-anchor
   const int32_t A_H = (int32_t)DIV_COUNTER;
   uint16_t gridAmp[nRungs];
 
@@ -1730,12 +1711,15 @@ bool calibrate_DCO_freq_trace(DCOCalibrationContext& ctx) {
     ampByPair[pair]  = amp;  // exactly the grid amp (DIV_COUNTER on last)
     add_known(found, (float)amp);
 
+    // Pair 1 (first grid rung / A_L) is the designated low-frequency anchor.
     const uint8_t src = (amp == DIV_COUNTER) ? (uint8_t)CAL_SRC_ENDPOINT_FULL
+                      : (pair == firstRung)  ? (uint8_t)CAL_SRC_MANUAL
                       : (amp == anchorAmp)   ? (uint8_t)CAL_SRC_ANCHOR
                                              : (uint8_t)CAL_SRC_RUNG;
     cal_report_set_pair_from_gap(pair, g_lastFreqBisectGapUs, found, src);
     Serial.println((String)"[FREQ_TRACE] DCO=" + ctx.dcoIndex +
                    " pair=" + pair + " amp=" + amp +
+                   ((pair == firstRung) ? " low-anchor" : "") +
                    " freq=" + fmt_freq(found) +
                    freq_trace_quality(g_lastFreqBisectGapUs, found,
                                       g_lastFreqBisectProbes,
@@ -1763,12 +1747,34 @@ bool calibrate_DCO_freq_trace(DCOCalibrationContext& ctx) {
   }
 
   // --- Pair 0: amp comp 0 (store floor 0.1 Hz) ------------------------------
+  // Extrapolate from measured low grid rungs (pair 1 = low-freq anchor first).
   const float firstPairHz = freqByPair[firstRung];
   const FreqSearchBounds f0Bounds = amp0_search_band(firstPairHz);
   const float            f0FloorHz = f0Bounds.loHz;
   const float            f0CeilHz  = f0Bounds.hiHz;
 
-  float f0Model = amp0_fit_freq(knownAmp, knownFreq, knownCount);
+  float lowAmp[kAmp0FitPoints + 3];
+  float lowFreq[kAmp0FitPoints + 3];
+  int   lowCount = 0;
+  for (int p = firstRung; p <= lastRung && lowCount < (int)(sizeof(lowAmp) / sizeof(lowAmp[0])); ++p) {
+    if (!(ampByPair[p] > 0) || !(freqByPair[p] > 0.0f)) continue;
+    lowAmp[lowCount]  = (float)ampByPair[p];
+    lowFreq[lowCount] = freqByPair[p];
+    ++lowCount;
+  }
+
+  float f0Model = amp0_fit_freq(lowAmp, lowFreq, lowCount);
+  if (!(f0Model > 0.0f) && lowCount >= 2) {
+    // Linear through the two lowest measured rungs (pair 1, pair 2).
+    const float a1 = (float)ampByPair[firstRung];
+    const float f1 = freqByPair[firstRung];
+    const float a2 = (float)ampByPair[firstRung + 1];
+    const float f2 = freqByPair[firstRung + 1];
+    if (a2 > a1 && f2 > f1 && a1 > 0.0f) {
+      const float slope = (f2 - f1) / (a2 - a1);
+      f0Model = f1 - slope * a1;
+    }
+  }
   if (!(f0Model > 0.0f)) {
     f0Model = freq_trace_guess(knownAmp, knownFreq, knownCount, 0.0f);
   }
@@ -1777,16 +1783,23 @@ bool calibrate_DCO_freq_trace(DCOCalibrationContext& ctx) {
   const bool amp0Calc = (autotuneAmp0Mode == AMP0_MODE_CALC) ||
                         (calibrationPrecision == CAL_PRECISION_FAST);
   if (amp0Calc) {
-    if (!(f0Est > 0.0f)) f0Est = sqrtf(f0FloorHz * f0CeilHz);
-    if (f0Est < kAmp0StoreFloorHz) f0Est = kAmp0StoreFloorHz;
-    if (f0Est > f0CeilHz) f0Est = f0CeilHz;
+    // Keep only a sane extrapolation strictly below pair 1. Mid-band
+    // intercepts (~7 Hz) crowd the low-freq anchor — fall back to the
+    // intentional store floor instead of sqrt(band) / ceil clamps.
+    const bool sane = (f0Est > 0.0f) &&
+                      (f0Est < firstPairHz) &&
+                      (f0Est < kAmp0MinFreqHz);
+    if (!sane || f0Est < kAmp0StoreFloorHz) {
+      f0Est = kAmp0StoreFloorHz;
+    }
     cal_report_set_pair(0, kCalDutyErrUnknown, CAL_SRC_FILLED);
     Serial.println((String)"[FREQ_TRACE] DCO=" + ctx.dcoIndex +
                    " bottom endpoint calculated: " + fmt_freq(f0Est) +
                    " Hz (amp-0 hunt skipped, " +
                    ((calibrationPrecision == CAL_PRECISION_FAST)
                       ? "FAST run"
-                      : "CALC mode; cmd 40 to measure") + ")");
+                      : "CALC mode; cmd 40 to measure") +
+                   "; pair1=" + fmt_freq(firstPairHz) + ")");
   } else {
     {
       const float raw = f0Est;
@@ -1825,7 +1838,11 @@ bool calibrate_DCO_freq_trace(DCOCalibrationContext& ctx) {
           stored = f0Model;
           srcName = "model estimate";
         }
-        if (!(stored > 0.0f)) stored = f0Est;
+        if (!(stored > 0.0f) || stored >= firstPairHz ||
+            stored >= kAmp0MinFreqHz) {
+          stored = kAmp0StoreFloorHz;
+          srcName = "store floor";
+        }
         if (stored < kAmp0StoreFloorHz) stored = kAmp0StoreFloorHz;
         if (stored > f0CeilHz) stored = f0CeilHz;
         f0Est = stored;
@@ -1837,7 +1854,7 @@ bool calibrate_DCO_freq_trace(DCOCalibrationContext& ctx) {
       }
     }
   }
-  if (f0Est < kAmp0StoreFloorHz) {
+  if (f0Est < kAmp0StoreFloorHz || f0Est >= firstPairHz) {
     f0Est = kAmp0StoreFloorHz;
   }
   freqByPair[0] = f0Est;
