@@ -1076,7 +1076,7 @@ static const char *cal_point_source_name(uint8_t src) {
   case CAL_SRC_ENDPOINT_AMP0:
     return "endpoint-amp0";
   case CAL_SRC_MANUAL:
-    return "manual";
+    return "low-anchor";
   case CAL_SRC_FILLED:
     return "filled";
   case CAL_SRC_SENTINEL:
@@ -1132,7 +1132,7 @@ void print_calibration_report(uint8_t dcoIndex, const uint32_t *data) {
     }
     if (src == CAL_SRC_RUNG || src == CAL_SRC_ANCHOR ||
         src == CAL_SRC_ENDPOINT_FULL || src == CAL_SRC_ENDPOINT_AMP0 ||
-        src == CAL_SRC_REFINED) {
+        src == CAL_SRC_MANUAL || src == CAL_SRC_REFINED) {
       ++measured;
     }
 
