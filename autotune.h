@@ -459,6 +459,10 @@ struct CalPrecisionOverride {
 // =============================================================================
 // Function Prototypes
 // =============================================================================
+// Sketch-provided: set one oscillator frequency (A vs B / DMA vs TXF).
+// Implemented in DCO6/voices.ino — shared must not call clkdiv macros directly.
+void dco_set_osc_freq(uint8_t osc, float freqHz);
+
 void autotune_drive_core(uint8_t osc, float freqHz, uint16_t ampValue);
 void autotune_manual_task();
 void autotune_loop_task();
