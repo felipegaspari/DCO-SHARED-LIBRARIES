@@ -1400,22 +1400,14 @@ bool calibrate_DCO_freq_trace(DCOCalibrationContext& ctx) {
                  freq_trace_quality(anchorGapUs, anchorFreq,
                                     g_lastFreqBisectProbes, g_lastSettleChecks));
 
-  // A_L = manual baseline amp (geometric-grid lower bound only). Pair 1 is
-  // measured later on the downward pass as the low-frequency anchor, seeded
-  // from the model after ups — do not hunt A_L here (avoids a slow early
-  // FREQ_TRACE_MANUAL from ~C0 before the upward grid).
-  int32_t manualAmp = (int32_t)ctx.initManualAmpByOsc[ctx.dcoIndex] +
-                      (int32_t)ctx.manualOffsetByOsc[ctx.dcoIndex];
-  if (manualAmp < 1) manualAmp = 1;
-  if (manualAmp > (int32_t)DIV_COUNTER) manualAmp = (int32_t)DIV_COUNTER;
-
-  // --- Re-anchor at 440 Hz --------------------------------------------------
+  // --- Re-anchor at 440 Hz (this run only; do not overwrite manual ampComp440)
   {
     const float target440 = note_to_freq(manual_cal_reference_note);
     const uint16_t storedAmp = anchorAmp;
     float cents = 1200.0f * log2f(anchorFreq / target440);
-    int tries = cal_precision().anchorTries;
-    if (tries < 1) tries = 1;
+    // Need ≥2 known points before freq_trace_guess can refine (pre-amp-grid).
+    int tries = (knownCount >= 2) ? cal_precision().anchorTries : 0;
+    if (tries < 0) tries = 0;
 
     for (int attempt = 0;
          attempt < tries &&
@@ -1459,18 +1451,21 @@ bool calibrate_DCO_freq_trace(DCOCalibrationContext& ctx) {
                    " freq=" + fmt_freq(anchorFreq) + " dev=" + cents + " cents" +
                    " (tol=" + kAnchorToleranceHz + " Hz)" +
                    " gapUs=" + anchorGapUs +
-                   " dutyErr=" + duty_err_pct_from_gap(anchorGapUs, anchorFreq) + "%");
-
-    if (anchorAmp != storedAmp) {
-      ampComp440[ctx.dcoIndex] = anchorAmp;
-      update_FS_AmpComp440(ctx.dcoIndex, anchorAmp);
-      Serial.println((String)"[FREQ_TRACE_ANCHOR] DCO=" + ctx.dcoIndex +
-                     " manual 440 Hz value corrected " + storedAmp + " -> " +
-                     anchorAmp + " and persisted");
-    }
+                   " dutyErr=" + duty_err_pct_from_gap(anchorGapUs, anchorFreq) + "%" +
+                   " (run-local only; manual ampComp440 not overwritten)");
+    (void)storedAmp;
   }
 
-  // --- Bootstrap cluster (model only) ---------------------------------------
+  // Manual baseline amp from manual calibration (trimpot / offset). Pair 1 amp
+  // is exactly this value — never invent or nearest-replace it. Freq at this
+  // amp is measured later on the downward pass (no early FREQ_TRACE_MANUAL).
+  int32_t manualAmp = (int32_t)ctx.initManualAmpByOsc[ctx.dcoIndex] +
+                      (int32_t)ctx.manualOffsetByOsc[ctx.dcoIndex];
+  if (manualAmp < 1) manualAmp = 1;
+  if (manualAmp >= (int32_t)anchorAmp) manualAmp = (int32_t)anchorAmp - 1;
+  if (manualAmp < 1) manualAmp = 1;
+
+  // --- Bootstrap cluster (model only; stay above the manual baseline) -------
   {
     const int nBootstrap =
       (calibrationPrecision == CAL_PRECISION_FAST) ? 2 : 4;
@@ -1480,9 +1475,8 @@ bool calibrate_DCO_freq_trace(DCOCalibrationContext& ctx) {
       }
       int32_t amp = lroundf((float)anchorAmp *
                             exp2f((float)kBootstrapSemitones[b] / 12.0f));
-      if (amp < 1) amp = 1;
-      if (amp > (int32_t)DIV_COUNTER) amp = (int32_t)DIV_COUNTER;
-      if (amp == (int32_t)anchorAmp) {
+      if (amp <= manualAmp || amp >= (int32_t)DIV_COUNTER ||
+          amp == (int32_t)anchorAmp) {
         continue;
       }
 
@@ -1511,7 +1505,8 @@ bool calibrate_DCO_freq_trace(DCOCalibrationContext& ctx) {
   }
 
   // --- Geometric amp grid: A_L … DIV_COUNTER (last rung = full wrap) --------
-  const int32_t A_L = manualAmp;  // lower bound; pair 1 measured on downs as low-anchor
+  // A_L / pair 1 amp = manual calibration baseline (not invented by auto).
+  const int32_t A_L = manualAmp;
   const int32_t A_H = (int32_t)DIV_COUNTER;
   uint16_t gridAmp[nRungs];
 
@@ -1562,14 +1557,14 @@ bool calibrate_DCO_freq_trace(DCOCalibrationContext& ctx) {
   }
   gridAmp[nRungs - 1] = DIV_COUNTER;
 
-  // Nearest-replace ampComp440 into the open rungs (not the last / wrap rung),
-  // unless the anchor itself is DIV_COUNTER.
+  // Nearest-replace ampComp440 into open rungs above pair 1 (never replace
+  // the manual baseline rung, never the last / wrap rung unless a440 is wrap).
   {
     const uint16_t a440 = anchorAmp;
-    int best = 0;
+    int best = 1;
     uint16_t bestDist = 0xFFFFu;
     const int replaceLast = (a440 == DIV_COUNTER) ? (nRungs - 1) : (nRungs - 2);
-    for (int k = 0; k <= replaceLast; ++k) {
+    for (int k = 1; k <= replaceLast; ++k) {
       const uint16_t d = (gridAmp[k] > a440) ? (gridAmp[k] - a440)
                                              : (a440 - gridAmp[k]);
       if (d < bestDist) {
@@ -1577,9 +1572,9 @@ bool calibrate_DCO_freq_trace(DCOCalibrationContext& ctx) {
         best = k;
       }
     }
-    if (a440 >= 1 && a440 <= DIV_COUNTER) {
+    if (a440 >= 1 && a440 <= DIV_COUNTER && best >= 1) {
       gridAmp[best] = a440;
-      // Restore mono around the replaced slot.
+      // Restore mono around the replaced slot; keep rung 0 = manual amp.
       for (int k = best + 1; k < nRungs - 1; ++k) {
         if (gridAmp[k] <= gridAmp[k - 1]) {
           uint32_t next = (uint32_t)gridAmp[k - 1] + 1u;
@@ -1587,14 +1582,20 @@ bool calibrate_DCO_freq_trace(DCOCalibrationContext& ctx) {
           gridAmp[k] = (uint16_t)next;
         }
       }
-      for (int k = best - 1; k >= 0; --k) {
+      for (int k = best - 1; k >= 1; --k) {
         if (gridAmp[k] >= gridAmp[k + 1]) {
           uint32_t prev = (uint32_t)gridAmp[k + 1] - 1u;
-          if (prev < 1u) prev = 1u;
+          if (prev <= (uint32_t)manualAmp) prev = (uint32_t)manualAmp + 1u;
           gridAmp[k] = (uint16_t)prev;
         }
       }
       gridAmp[nRungs - 1] = DIV_COUNTER;
+    }
+    gridAmp[0] = (uint16_t)manualAmp;
+    if (nRungs > 1 && gridAmp[1] <= gridAmp[0]) {
+      uint32_t next = (uint32_t)gridAmp[0] + 1u;
+      if (next >= (uint32_t)DIV_COUNTER) next = (uint32_t)DIV_COUNTER - 1u;
+      gridAmp[1] = (uint16_t)next;
     }
   }
 
@@ -1635,6 +1636,9 @@ bool calibrate_DCO_freq_trace(DCOCalibrationContext& ctx) {
   for (int k = 0; k < nRungs; ++k) {
     ampByPair[firstRung + k] = gridAmp[k];
   }
+  // Pair 1 amp is the manually set baseline — pin it before measuring.
+  ampByPair[firstRung] = (uint16_t)manualAmp;
+  gridAmp[0] = (uint16_t)manualAmp;
 
   // Measure one grid amp: seed freq-for-amp, then duty50 search. Amp is never
   // changed (no retry_rung). Last rung uses the full-amp seed helpers + FINE.
@@ -1643,7 +1647,8 @@ bool calibrate_DCO_freq_trace(DCOCalibrationContext& ctx) {
       return false;
     }
     const int pair = firstRung + k;
-    const uint16_t amp = gridAmp[k];
+    // Pair 1: always the manual calibration amp (never a guessed replacement).
+    const uint16_t amp = (k == 0) ? (uint16_t)manualAmp : gridAmp[k];
     float fSeed = freq_trace_guess(knownAmp, knownFreq, knownCount, (float)amp);
     float window = gridWindow;
     bool useFine = false;
@@ -1719,7 +1724,7 @@ bool calibrate_DCO_freq_trace(DCOCalibrationContext& ctx) {
     cal_report_set_pair_from_gap(pair, g_lastFreqBisectGapUs, found, src);
     Serial.println((String)"[FREQ_TRACE] DCO=" + ctx.dcoIndex +
                    " pair=" + pair + " amp=" + amp +
-                   ((pair == firstRung) ? " low-anchor" : "") +
+                   ((pair == firstRung) ? " manual" : "") +
                    " freq=" + fmt_freq(found) +
                    freq_trace_quality(g_lastFreqBisectGapUs, found,
                                       g_lastFreqBisectProbes,
@@ -1738,6 +1743,9 @@ bool calibrate_DCO_freq_trace(DCOCalibrationContext& ctx) {
       return false;
     }
   }
+
+  // Pin pair 1 to the manual baseline amp after downs (freq already measured).
+  ampByPair[firstRung] = (uint16_t)manualAmp;
 
   // No sentinel: lastRung already holds the measured DIV_COUNTER point.
   ampByPair[lastRung] = DIV_COUNTER;

@@ -154,7 +154,7 @@ enum CalPointSource : uint8_t {
   CAL_SRC_ANCHOR,
   CAL_SRC_ENDPOINT_FULL,
   CAL_SRC_ENDPOINT_AMP0,
-  CAL_SRC_MANUAL,  // pair 1 low-frequency anchor (A_L / manual baseline amp)
+  CAL_SRC_MANUAL,  // pair 1 = manual calibration baseline amp
   CAL_SRC_FILLED,
   CAL_SRC_SENTINEL,
   CAL_SRC_REFINED

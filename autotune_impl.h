@@ -1076,7 +1076,7 @@ static const char *cal_point_source_name(uint8_t src) {
   case CAL_SRC_ENDPOINT_AMP0:
     return "endpoint-amp0";
   case CAL_SRC_MANUAL:
-    return "low-anchor";
+    return "manual";
   case CAL_SRC_FILLED:
     return "filled";
   case CAL_SRC_SENTINEL:
