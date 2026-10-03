@@ -1679,17 +1679,16 @@ bool calibrate_DCO_freq_trace(DCOCalibrationContext& ctx) {
   for (int k = 0; k < nRungs; ++k) {
     ampByPair[firstRung + k] = gridAmp[k];
   }
-  // Pair 1 = manual-cal low anchor (amp+freq). Never re-search this rung.
-  // Do NOT add_known(manualFreq, manualAmp): that (noteFreq, amp) pair is not
-  // on f∝A and poisons seeds for the next geometric amps (pair 2 collapse).
+  // Pair 1 amp = manual-cal low anchor (fixed). Freq is measured AFTER downs
+  // with a seed from pair 2 / measured slope — not a cold nominal hunt, and
+  // not added to known[] until measured (nominal noteFreq is not on f∝A).
   gridAmp[0] = (uint16_t)manualAmp;
   ampByPair[firstRung] = (uint16_t)manualAmp;
-  freqByPair[firstRung] = manualFreq;
-  cal_report_set_pair(firstRung, kCalDutyErrUnknown, CAL_SRC_MANUAL);
+  freqByPair[firstRung] = manualFreq;  // placeholder for pair2 targeting only
   Serial.println((String)"[FREQ_TRACE] DCO=" + ctx.dcoIndex +
                  " pair=" + firstRung + " amp=" + manualAmp +
-                 " manual freq=" + fmt_freq(manualFreq) +
-                 " (pinned low-anchor, not searched, not in f∝A seed)");
+                 " manual-amp pinned; freq to measure after downs"
+                 " (nominal=" + fmt_freq(manualFreq) + ")");
 
   // One geometric frequency step above the manual note (same stepRatio).
   const float fTargetPair2 = manualFreq * ampStepRatio;
@@ -1885,10 +1884,61 @@ bool calibrate_DCO_freq_trace(DCOCalibrationContext& ctx) {
     }
   }
 
-  // Re-pin pair 1 after grid measure (guards against any mono side effects).
-  ampByPair[firstRung] = (uint16_t)manualAmp;
-  freqByPair[firstRung] = manualFreq;
-  cal_report_set_pair(firstRung, kCalDutyErrUnknown, CAL_SRC_MANUAL);
+  // Pair 1: keep manual amp; measure freq now (seed from pair 2 / measured slope).
+  {
+    ampByPair[firstRung] = (uint16_t)manualAmp;
+    gridAmp[0] = (uint16_t)manualAmp;
+
+    float fSeed = 0.0f;
+    if (freqByPair[firstRung + 1] > 0.0f) {
+      fSeed = freqByPair[firstRung + 1] / fmaxf(ampStepRatio, 1.001f);
+    }
+    if (!(fSeed > 0.0f)) {
+      fSeed = freq_trace_guess(knownAmp, knownFreq, knownCount, (float)manualAmp);
+    }
+    if (!(fSeed > 0.0f)) {
+      fSeed = manualFreq;  // last resort: nominal note
+    }
+    // Keep seed below pair 2 so the hunt stays in the low band.
+    if (freqByPair[firstRung + 1] > 0.0f &&
+        fSeed >= freqByPair[firstRung + 1]) {
+      fSeed = freqByPair[firstRung + 1] / fmaxf(ampStepRatio, 1.001f);
+    }
+
+    float found = find_freq_for_duty50((uint16_t)manualAmp, fSeed, gridWindow,
+                                       true);
+    if (calibrationCancelRequested) {
+      return false;
+    }
+    if (!(found > 0.0f)) {
+      Serial.println((String)"[FREQ_TRACE_GUARD] DCO=" + ctx.dcoIndex +
+                     " no signal at manual amp=" + manualAmp +
+                     "; keeping nominal " + fmt_freq(manualFreq));
+      found = manualFreq;
+      cal_report_set_pair(firstRung, kCalDutyErrUnknown, CAL_SRC_MANUAL);
+    } else {
+      // Stay strictly below pair 2 for table mono.
+      if (freqByPair[firstRung + 1] > 0.0f &&
+          found >= freqByPair[firstRung + 1]) {
+        found = freqByPair[firstRung + 1] / fmaxf(ampStepRatio, 1.001f);
+        Serial.println((String)"[FREQ_TRACE_GUARD] DCO=" + ctx.dcoIndex +
+                       " pair=1 freq clamped below pair 2 for mono");
+      }
+      cal_report_set_pair_from_gap(firstRung, g_lastFreqBisectGapUs, found,
+                                   CAL_SRC_MANUAL);
+      Serial.println((String)"[FREQ_TRACE] DCO=" + ctx.dcoIndex +
+                     " pair=" + firstRung + " amp=" + manualAmp +
+                     " manual freq=" + fmt_freq(found) +
+                     " (measured after downs, seed=" + fmt_freq(fSeed) + ")" +
+                     freq_trace_quality(g_lastFreqBisectGapUs, found,
+                                        g_lastFreqBisectProbes,
+                                        g_lastSettleChecks));
+    }
+    freqByPair[firstRung] = found;
+    ampByPair[firstRung] = (uint16_t)manualAmp;
+    // Measured point may feed amp0 fit; still was not used to seed pair 2.
+    add_known(found, (float)manualAmp);
+  }
 
   // No sentinel: lastRung already holds the measured DIV_COUNTER point.
   ampByPair[lastRung] = DIV_COUNTER;
