@@ -143,7 +143,7 @@ void apply_pw_baseline(uint8_t ch) {
 }
 
 void apply_pw_center_solo(uint8_t soloCh) {
-  const uint16_t muteVal = (currentDCO & 1) ? 0 : MUTE_PW_CHANNEL;
+  const uint16_t muteVal = osc_pw_mute_level(currentDCO);
   for (uint8_t ch = 0; ch < NUM_PW_CHANNELS; ++ch) {
     if (PW_PINS[ch] == PW_PIN_UNASSIGNED)
       continue;
@@ -190,7 +190,7 @@ static void disable_all_oscillators_and_range_pwm() {
     }
   }
   
-  const uint16_t muteVal = (currentDCO & 1) ? 0 : MUTE_PW_CHANNEL;
+  const uint16_t muteVal = osc_pw_mute_level(currentDCO);
   const bool hasPW = osc_has_pw(currentDCO);
   for (int i = 0; i < NUM_PW_CHANNELS; i++) {
     #ifndef RANGE0_PIO_DITHER_TEST
@@ -288,7 +288,7 @@ static void disable_all_oscillators_and_range_pwm() {
 }
 
 void apply_pw_baseline_solo(uint8_t soloCh) {
-  const uint16_t muteVal = (currentDCO & 1) ? 0 : MUTE_PW_CHANNEL;
+  const uint16_t muteVal = osc_pw_mute_level(currentDCO);
   for (uint8_t ch = 0; ch < NUM_PW_CHANNELS; ++ch) {
     if (ch == soloCh) {
       apply_pw_baseline(ch);

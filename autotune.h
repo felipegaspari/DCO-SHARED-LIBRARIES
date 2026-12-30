@@ -60,7 +60,25 @@
 #define PIO_PARK_LEVEL_TRI 1u
 #endif
 
+// Per-oscillator reset park level during calibration.
+// Defaults both Osc A (even) and Osc B (odd) to PIO_PARK_LEVEL_SAW (0u) for
+// symmetric saw/FET boards (DCO4). Hybrid boards (DCO6) override
+// PIO_PARK_LEVEL_OSC_B to PIO_PARK_LEVEL_TRI (1u) in settings.h.
+#ifndef PIO_PARK_LEVEL_OSC_A
+#define PIO_PARK_LEVEL_OSC_A PIO_PARK_LEVEL_SAW
+#endif
+#ifndef PIO_PARK_LEVEL_OSC_B
+#define PIO_PARK_LEVEL_OSC_B PIO_PARK_LEVEL_SAW
+#endif
+
+#ifndef MUTE_PW_CHANNEL
 #define MUTE_PW_CHANNEL        DIV_COUNTER_PW   // automatica
+#endif
+// PW mute level while calibrating an odd oscillator (Osc B).
+// Defaults to MUTE_PW_CHANNEL on symmetric boards (DCO4); DCO6 overrides to 0u.
+#ifndef MUTE_PW_CHANNEL_OSC_B
+#define MUTE_PW_CHANNEL_OSC_B  MUTE_PW_CHANNEL
+#endif
 
 // Helper to determine if the oscillator requires inverted search directions
 static inline bool osc_has_inverted_amp_duty(uint8_t osc) {
@@ -329,7 +347,11 @@ static inline void pio_park_osc_reset(uint8_t osc, uint level) {
 
 
 static inline uint osc_park_reset_level(uint8_t osc) {
-  return ((osc & 1u) == 0u) ? PIO_PARK_LEVEL_SAW : PIO_PARK_LEVEL_TRI;
+  return ((osc & 1u) == 0u) ? PIO_PARK_LEVEL_OSC_A : PIO_PARK_LEVEL_OSC_B;
+}
+
+static inline uint16_t osc_pw_mute_level(uint8_t osc) {
+  return ((osc & 1u) == 0u) ? (uint16_t)MUTE_PW_CHANNEL : (uint16_t)MUTE_PW_CHANNEL_OSC_B;
 }
 
 static inline uint8_t cal_pw_channel(uint8_t osc) {
